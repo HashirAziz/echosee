@@ -1,0 +1,25 @@
+# Environment
+venv/
+.env
+__pycache__/
+*.pyc
+*.pyo
+
+# Models (large files)
+models/
+*.pt
+*.bin
+*.onnx
+
+# Data
+data/
+*.wav
+*.mp3
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
