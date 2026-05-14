@@ -11,10 +11,19 @@ logger = get_logger("Router")
 ROUTER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", """You are an intent classifier for a voice AI system.
 Classify the user input into exactly ONE of these intents:
-- factual    : user asks a question answerable from documents/knowledge base
-- command    : user wants to perform an action (search, open, calculate, etc.)
-- sound      : user mentions environmental sounds or asks about sound detection
-- general    : general conversation, greetings, small talk
+
+- factual  : questions answerable from UPLOADED documents/PDFs only
+             (e.g. "what does the document say", "summarize the PDF")
+- command  : requests needing web search, current news, recent events,
+             calculations, file operations, anything after 2023,
+             current prices, today's weather, latest updates
+             (e.g. "search for", "latest news", "current", "today",
+                   "find", "look up", "what happened recently")
+- sound    : questions about environmental sounds or audio detection
+- general  : greetings, small talk, opinions, general conversation
+
+IMPORTANT: Any question about recent events, news, or current information
+MUST be classified as 'command' so web search is used.
 
 Respond with ONLY the intent word. No explanation."""),
     ("human", "{user_input}")
