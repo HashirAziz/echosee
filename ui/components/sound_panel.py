@@ -80,44 +80,37 @@ def render_sound_panel(session):
 
 
 def _render_direction_radar(angle_deg: float):
-    """Plotly polar radar showing sound direction."""
-    rad = math.radians(angle_deg)
-
+    import math
     fig = go.Figure()
 
-    # Background circle
     fig.add_trace(go.Scatterpolar(
-        r=[1]*361,
-        theta=list(range(361)),
+        r=[1]*361, theta=list(range(361)),
         mode="lines",
-        line=dict(color="#2A2D3E", width=1),
-        showlegend=False,
-        hoverinfo="none"
+        line=dict(color="rgba(155,109,255,0.15)", width=1),
+        showlegend=False, hoverinfo="none"
     ))
-
-    # Direction needle
     fig.add_trace(go.Scatterpolar(
-        r=[0, 0.85],
-        theta=[0, angle_deg],
+        r=[0, 0.85], theta=[0, angle_deg],
         mode="lines+markers",
-        line=dict(color="#00D4B4", width=3),
-        marker=dict(size=[0, 10], color="#00D4B4"),
+        line=dict(color="#FF6EC7", width=3),
+        marker=dict(size=[0, 12], color="#9B6DFF",
+                    line=dict(color="#FF6EC7", width=2)),
         showlegend=False
     ))
-
     fig.update_layout(
         polar=dict(
-            bgcolor="#13161E",
+            bgcolor="rgba(10,8,25,0.80)",
             angularaxis=dict(
-                tickvals=[0, 45, 90, 135, 180, 225, 270, 315],
-                ticktext=["F", "FR", "R", "BR", "B", "BL", "L", "FL"],
-                tickfont=dict(size=10, color="#6B7280"),
-                linecolor="#2A2D3E",
-                gridcolor="#2A2D3E",
+                tickvals=[0,45,90,135,180,225,270,315],
+                ticktext=["F","FR","R","BR","B","BL","L","FL"],
+                tickfont=dict(size=10, color="#7C6B9E"),
+                linecolor="rgba(155,109,255,0.15)",
+                gridcolor="rgba(155,109,255,0.10)",
             ),
-            radialaxis=dict(visible=False, range=[0, 1]),
+            radialaxis=dict(visible=False, range=[0,1]),
         ),
-        paper_bgcolor="#0D0F14",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=20, r=20, t=20, b=20),
         height=200,
     )

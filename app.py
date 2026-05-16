@@ -26,33 +26,25 @@ apply_theme()
 # ── SHARED STATE ─────────────────────────────────────────────────────
 if "shared" not in st.session_state:
     st.session_state["shared"] = {
-        # System
         "mic_running"        : False,
         "voice_active"       : False,
         "sound_active"       : False,
         "lip_active"         : False,
-        # Voice
         "chat_history"       : [],
         "live_transcript"    : "Waiting for speech...",
         "last_audio_path"    : None,
         "last_latency"       : 0.0,
-        # Sound
         "latest_sound"       : {},
         "sound_history"      : [],
-        # Lip
         "lip_data"           : {},
         "lip_frame_count"    : 0,
-        # Logs
         "system_logs"        : [],
-        # LangGraph
         "last_trace"         : [],
         "last_intent"        : "",
         "last_active_agent"  : "",
         "last_retrieved_docs": [],
-        # Memory
         "memory_history"     : [],
         "session_id"         : "default",
-        # RAG
         "rag_docs_count"     : 0,
     }
 
@@ -95,7 +87,11 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
     cfg.TTS_VOICE     = tts_voice
 
     try:
-        from src.voice.stt      import SpeechToText
+        import asyncio
+        import edge_tts
+        import soundfile as sf
+        import sounddevice as sd
+        from src.voice.stt        import SpeechToText
         from backend.agent_runner import run_agent
     except Exception as e:
         log(f"Voice import error: {e}", "error")
@@ -111,6 +107,7 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
 
     while shared.get("mic_running", False):
         try:
+            # Step 1 — Listen
             shared["live_transcript"] = "🎙️ Listening..."
             audio = stt.record_audio()
 
@@ -118,6 +115,7 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
                 shared["live_transcript"] = "No speech detected..."
                 continue
 
+            # Step 2 — Transcribe
             shared["live_transcript"] = "⏳ Transcribing..."
             text = stt.transcribe(audio)
 
@@ -128,29 +126,60 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
             shared["live_transcript"] = f"✅ {text}"
             log(f"STT: {text}", "info")
 
-            # ── Run full LangGraph workflow ──────────────────────────
+            # Step 3 — Run LangGraph agents
             shared["live_transcript"] = "🤖 Agents processing..."
             result = run_agent(text, session_id=session_id)
+            reply  = result.get("response", "")
 
-            # Update shared state from result
-            reply = result.get("response", "")
-            shared["chat_history"].append({"role": "user",      "content": text})
-            shared["chat_history"].append({"role": "assistant",  "content": reply})
-            shared["last_trace"]         = result.get("trace", [])
-            shared["last_intent"]        = result.get("intent", "")
-            shared["last_active_agent"]  = result.get("next_agent", "")
-            shared["last_latency"]       = result.get("latency", 0.0)
-            shared["last_retrieved_docs"]= result.get("retrieved_docs") or []
-            shared["last_audio_path"]    = result.get("audio_path")
-
-            # Update memory history for viewer
-            from memory.conversation import EchoSeeMemory
-            mem = EchoSeeMemory(session_id=session_id)
-            shared["memory_history"] = mem.get_history()
+            # Step 4 — Update UI state
+            shared["chat_history"].append({"role": "user",     "content": text})
+            shared["chat_history"].append({"role": "assistant", "content": reply})
+            shared["last_trace"]          = result.get("trace", [])
+            shared["last_intent"]         = result.get("intent", "")
+            shared["last_active_agent"]   = result.get("next_agent", "")
+            shared["last_latency"]        = result.get("latency", 0.0)
+            shared["last_retrieved_docs"] = result.get("retrieved_docs") or []
 
             log(f"Agent: {result.get('next_agent')} | "
                 f"Intent: {result.get('intent')} | "
-                f"{result.get('latency',0):.1f}s", "info")
+                f"{result.get('latency', 0):.1f}s", "info")
+
+            # Step 5 — Update memory viewer
+            try:
+                from memory.conversation import EchoSeeMemory
+                mem = EchoSeeMemory(session_id=session_id)
+                shared["memory_history"] = mem.get_history()
+            except Exception as e:
+                log(f"Memory update error: {e}", "warn")
+
+            # Step 6 — TTS synthesize + AUTO-PLAY immediately
+            if reply.strip():
+                try:
+                    tmp = tempfile.NamedTemporaryFile(
+                        suffix=".mp3", delete=False,
+                        dir=tempfile.gettempdir()
+                    )
+                    tmp_path = tmp.name
+                    tmp.close()
+
+                    async def _synthesize():
+                        c = edge_tts.Communicate(reply, tts_voice)
+                        await c.save(tmp_path)
+
+                    asyncio.run(_synthesize())
+
+                    # Save for UI audio widget
+                    shared["last_audio_path"] = tmp_path
+                    log("TTS synthesized — auto-playing...", "info")
+
+                    # AUTO-PLAY through speakers
+                    data, sr = sf.read(tmp_path)
+                    sd.play(data, sr)
+                    sd.wait()   # block until speaking finishes
+                    log("TTS playback complete.", "info")
+
+                except Exception as e:
+                    log(f"TTS error: {e}", "error")
 
             if result.get("error"):
                 log(f"Agent error: {result['error']}", "error")
@@ -203,7 +232,9 @@ def lip_worker():
         if not cap.isOpened():
             log("Cannot open camera", "error")
             shared["lip_data"] = {
-                "state": "error", "caption": "❌ Camera not found", "mar": 0.0
+                "state"  : "error",
+                "caption": "❌ Camera not found",
+                "mar"    : 0.0
             }
             return
         cap.set(cv2.CAP_PROP_FRAME_WIDTH,  320)
@@ -235,15 +266,18 @@ def lip_worker():
     shared["lip_active"] = False
     log("Lip reader stopped", "warn")
 
+
 # ── Thread starters ───────────────────────────────────────────────────
 def start_voice_thread():
     t = st.session_state["_voice_thread"]
     if t is None or not t.is_alive():
         nt = threading.Thread(
             target=voice_worker,
-            args=(st.session_state["whisper_model"],
-                  st.session_state["tts_voice"],
-                  shared["session_id"]),
+            args=(
+                st.session_state["whisper_model"],
+                st.session_state["tts_voice"],
+                shared["session_id"],
+            ),
             daemon=True
         )
         nt.start()
@@ -276,7 +310,7 @@ if shared["mic_running"]:
 st.markdown("""
 <div class="echosee-header">
     <div class="echosee-logo">⬡ EchoSee</div>
-    <div style="color:#6B7280; font-size:13px; margin-left:8px;">
+    <div style="color:#7C6B9E; font-size:15px; margin-left:4px;">
         Multi-Agent AI · LangGraph · Voice · Sound · Vision
     </div>
 </div>
@@ -288,14 +322,20 @@ st.markdown("""
 with st.sidebar:
     st.markdown("""
     <div style="text-align:center; padding:16px 0 20px 0;">
-        <div style="font-size:26px; font-weight:800;
-            background:linear-gradient(135deg,#7C6BFF,#00D4B4);
-            -webkit-background-clip:text;
-            -webkit-text-fill-color:transparent;
-            background-clip:text;">⬡ EchoSee</div>
-        <div style="font-size:10px; color:#6B7280;
-                    letter-spacing:2px; margin-top:4px;">
-            MULTI-AGENT AI PLATFORM
+        <div style="font-size:28px; font-weight:900;
+            background: linear-gradient(135deg,
+                #C084FC 0%, #9B6DFF 30%, #FF6EC7 65%, #C084FC 100%);
+            background-size: 200% auto;
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            filter: drop-shadow(0 0 20px rgba(155,109,255,0.5));">
+            ⬡ EchoSee
+        </div>
+        <div style="font-size:11px; color:#7C6B9E;
+                    letter-spacing:2.5px; margin-top:6px;
+                    text-transform:uppercase;">
+            Multi-Agent AI Platform
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -303,8 +343,9 @@ with st.sidebar:
     st.markdown("---")
 
     # View selector
-    st.markdown('<p style="font-size:11px; color:#6B7280; '
-                'letter-spacing:1px; margin-bottom:8px;">VIEW</p>',
+    st.markdown('<p style="font-size:12px; color:#7C6B9E; '
+                'letter-spacing:1.5px; margin-bottom:8px; '
+                'text-transform:uppercase;">View</p>',
                 unsafe_allow_html=True)
     st.session_state["ui_tab"] = st.selectbox(
         "view",
@@ -319,8 +360,9 @@ with st.sidebar:
     st.markdown("---")
 
     # Mode selector
-    st.markdown('<p style="font-size:11px; color:#6B7280; '
-                'letter-spacing:1px; margin-bottom:8px;">MODE</p>',
+    st.markdown('<p style="font-size:12px; color:#7C6B9E; '
+                'letter-spacing:1.5px; margin-bottom:8px; '
+                'text-transform:uppercase;">Mode</p>',
                 unsafe_allow_html=True)
     st.session_state["mode"] = st.selectbox(
         "mode",
@@ -334,9 +376,10 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # Status
-    st.markdown('<p style="font-size:11px; color:#6B7280; '
-                'letter-spacing:1px; margin-bottom:8px;">STATUS</p>',
+    # Status indicators
+    st.markdown('<p style="font-size:12px; color:#7C6B9E; '
+                'letter-spacing:1.5px; margin-bottom:8px; '
+                'text-transform:uppercase;">Status</p>',
                 unsafe_allow_html=True)
     for label, active in [
         ("🎙️ Voice",    shared["voice_active"]),
@@ -347,32 +390,37 @@ with st.sidebar:
         text  = "● ACTIVE" if active else "○ STANDBY"
         st.markdown(
             f'<div style="display:flex; justify-content:space-between;'
-            f'align-items:center; margin:6px 0;">'
-            f'<span style="font-size:13px;">{label}</span>'
+            f'align-items:center; margin:8px 0;">'
+            f'<span style="font-size:14px;">{label}</span>'
             f'<span class="badge badge-{badge}">{text}</span></div>',
             unsafe_allow_html=True
         )
 
-    # Last intent indicator
+    # Intent indicator
     intent = shared.get("last_intent", "")
     if intent:
-        colors = {"general":"#7C6BFF","factual":"#00D4B4",
-                  "command":"#FFB347","sound":"#FF6B6B"}
-        c = colors.get(intent, "#6B7280")
+        colors = {
+            "general" : "#9B6DFF",
+            "factual" : "#C084FC",
+            "command" : "#FBBF24",
+            "sound"   : "#FF6EC7"
+        }
+        c = colors.get(intent, "#7C6B9E")
         st.markdown(
-            f'<div style="text-align:center; margin-top:8px;">'
+            f'<div style="text-align:center; margin-top:10px;">'
             f'<span style="background:{c}22; color:{c}; '
-            f'border:1px solid {c}44; padding:3px 12px; '
-            f'border-radius:10px; font-size:11px;">🔀 {intent.upper()}</span>'
-            f'</div>',
+            f'border:1px solid {c}44; padding:4px 14px; '
+            f'border-radius:12px; font-size:12px; font-weight:700;">'
+            f'🔀 {intent.upper()}</span></div>',
             unsafe_allow_html=True
         )
 
     st.markdown("---")
 
     # Mic controls
-    st.markdown('<p style="font-size:11px; color:#6B7280; '
-                'letter-spacing:1px; margin-bottom:8px;">MIC CONTROL</p>',
+    st.markdown('<p style="font-size:12px; color:#7C6B9E; '
+                'letter-spacing:1.5px; margin-bottom:8px; '
+                'text-transform:uppercase;">Mic Control</p>',
                 unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
@@ -392,13 +440,18 @@ with st.sidebar:
             shared["sound_active"]    = False
             shared["lip_active"]      = False
             shared["live_transcript"] = "⏹ Stopped."
+            try:
+                import sounddevice as sd
+                sd.stop()
+            except Exception:
+                pass
             log("All modules stopped", "warn")
 
     # Running indicator
     status_badge = "active" if shared["mic_running"] else "standby"
     status_text  = "● SYSTEM RUNNING" if shared["mic_running"] else "○ SYSTEM IDLE"
     st.markdown(
-        f'<div style="text-align:center; margin-top:8px;">'
+        f'<div style="text-align:center; margin-top:10px;">'
         f'<span class="badge badge-{status_badge}">{status_text}</span>'
         f'</div>',
         unsafe_allow_html=True
@@ -407,11 +460,13 @@ with st.sidebar:
     st.markdown("---")
 
     # Settings
-    st.markdown('<p style="font-size:11px; color:#6B7280; '
-                'letter-spacing:1px; margin-bottom:8px;">SETTINGS</p>',
+    st.markdown('<p style="font-size:12px; color:#7C6B9E; '
+                'letter-spacing:1.5px; margin-bottom:8px; '
+                'text-transform:uppercase;">Settings</p>',
                 unsafe_allow_html=True)
     st.session_state["whisper_model"] = st.selectbox(
-        "Whisper Model", ["base.en", "small", "medium"],
+        "Whisper Model",
+        ["base.en", "small", "medium"],
         index=["base.en","small","medium"].index(
             st.session_state["whisper_model"]),
         key="sel_whisper"
@@ -420,19 +475,18 @@ with st.sidebar:
         "TTS Voice",
         ["en-US-JennyNeural","en-US-GuyNeural","en-GB-SoniaNeural"],
         index=["en-US-JennyNeural","en-US-GuyNeural",
-               "en-GB-SoniaNeural"].index(st.session_state["tts_voice"]),
+               "en-GB-SoniaNeural"].index(
+                   st.session_state["tts_voice"]),
         key="sel_tts"
     )
-
-    # Session ID
     shared["session_id"] = st.text_input(
-        "Session ID", value=shared.get("session_id","default"),
+        "Session ID",
+        value=shared.get("session_id", "default"),
         key="session_input"
     )
 
     st.markdown("---")
 
-    # Clear all
     if st.button("🗑 Clear All", key="btn_clear_all"):
         shared["chat_history"]        = []
         shared["sound_history"]       = []
@@ -446,8 +500,8 @@ with st.sidebar:
         log("Dashboard cleared", "info")
 
     st.markdown(
-        '<div style="text-align:center; font-size:10px; '
-        'color:#6B7280; margin-top:12px;">'
+        '<div style="text-align:center; font-size:12px; '
+        'color:#7C6B9E; margin-top:14px;">'
         'EchoSee v2.0 · LangGraph + LangChain</div>',
         unsafe_allow_html=True
     )
@@ -459,7 +513,7 @@ render_stats_row(shared)
 st.markdown("<br>", unsafe_allow_html=True)
 
 # ════════════════════════════════════════════════════════════════════
-# MAIN LAYOUT — VIEW TABS
+# MAIN LAYOUT
 # ════════════════════════════════════════════════════════════════════
 view = st.session_state["ui_tab"]
 

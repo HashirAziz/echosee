@@ -1,5 +1,4 @@
-# tts.py — Text-to-Speech using edge-tts (online, high quality)
-#           Falls back to pyttsx3 (offline) if edge-tts fails
+# src/voice/tts.py — Text-to-Speech with auto-play
 import asyncio, tempfile, os
 import sounddevice as sd
 import soundfile as sf
@@ -23,7 +22,10 @@ class TextToSpeech:
             logger.info("TTS engine: pyttsx3 (offline fallback)")
 
     def speak(self, text: str):
-        """Convert text to speech and play it."""
+        """Convert text to speech and auto-play immediately."""
+        if not text.strip():
+            return
+        logger.info(f"Speaking: {text[:60]}...")
         if self.engine == "edge-tts":
             asyncio.run(self._speak_edge(text))
         else:
@@ -31,14 +33,19 @@ class TextToSpeech:
 
     async def _speak_edge(self, text: str):
         import edge_tts
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
+        with tempfile.NamedTemporaryFile(
+            suffix=".mp3", delete=False
+        ) as f:
             tmp_path = f.name
         try:
             communicate = edge_tts.Communicate(text, self.voice)
             await communicate.save(tmp_path)
             self._play_audio(tmp_path)
         finally:
-            os.unlink(tmp_path)
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
     def _speak_pyttsx3(self, text: str):
         import pyttsx3
@@ -48,7 +55,8 @@ class TextToSpeech:
         engine.runAndWait()
 
     def _play_audio(self, path: str):
+        """Play audio file immediately via sounddevice."""
         data, sr = sf.read(path)
         sd.play(data, sr)
         sd.wait()
-        logger.info("Audio playback complete.")
+        logger.info("Playback complete.")
