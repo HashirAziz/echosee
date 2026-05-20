@@ -89,7 +89,7 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
     try:
         import asyncio
         import edge_tts
-        import soundfile as sf
+        import soundfile   as sf
         import sounddevice as sd
         from src.voice.stt        import SpeechToText
         from backend.agent_runner import run_agent
@@ -132,8 +132,8 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
             reply  = result.get("response", "")
 
             # Step 4 — Update UI state
-            shared["chat_history"].append({"role": "user",     "content": text})
-            shared["chat_history"].append({"role": "assistant", "content": reply})
+            shared["chat_history"].append({"role": "user",      "content": text})
+            shared["chat_history"].append({"role": "assistant",  "content": reply})
             shared["last_trace"]          = result.get("trace", [])
             shared["last_intent"]         = result.get("intent", "")
             shared["last_active_agent"]   = result.get("next_agent", "")
@@ -152,34 +152,66 @@ def voice_worker(whisper_model: str, tts_voice: str, session_id: str):
             except Exception as e:
                 log(f"Memory update error: {e}", "warn")
 
-            # Step 6 — TTS synthesize + AUTO-PLAY immediately
+            # Step 6 — TTS synthesize + AUTO-PLAY (fixed asyncio + stutter-free)
             if reply.strip():
+                mp3_path = None
+                wav_path = None
                 try:
-                    tmp = tempfile.NamedTemporaryFile(
+                    mp3_tmp = tempfile.NamedTemporaryFile(
                         suffix=".mp3", delete=False,
                         dir=tempfile.gettempdir()
                     )
-                    tmp_path = tmp.name
-                    tmp.close()
+                    mp3_path = mp3_tmp.name
+                    mp3_tmp.close()
 
-                    async def _synthesize():
-                        c = edge_tts.Communicate(reply, tts_voice)
-                        await c.save(tmp_path)
+                    wav_tmp = tempfile.NamedTemporaryFile(
+                        suffix=".wav", delete=False,
+                        dir=tempfile.gettempdir()
+                    )
+                    wav_path = wav_tmp.name
+                    wav_tmp.close()
 
-                    asyncio.run(_synthesize())
+                    # Use new event loop per call — fixes thread shutdown error
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    try:
+                        async def _synthesize():
+                            c = edge_tts.Communicate(reply, tts_voice)
+                            await c.save(mp3_path)
+                        loop.run_until_complete(_synthesize())
+                    finally:
+                        loop.close()
 
-                    # Save for UI audio widget
-                    shared["last_audio_path"] = tmp_path
-                    log("TTS synthesized — auto-playing...", "info")
+                    # Save MP3 path for UI audio widget
+                    shared["last_audio_path"] = mp3_path
 
-                    # AUTO-PLAY through speakers
-                    data, sr = sf.read(tmp_path)
-                    sd.play(data, sr)
-                    sd.wait()   # block until speaking finishes
+                    # Convert MP3 → WAV for stutter-free playback
+                    try:
+                        from pydub import AudioSegment
+                        sound = AudioSegment.from_mp3(mp3_path)
+                        sound = sound.set_frame_rate(22050)
+                        sound.export(wav_path, format="wav")
+                        data, sr = sf.read(wav_path)
+                        log("TTS converted to WAV — playing...", "info")
+                    except Exception:
+                        # Fallback: read MP3 directly
+                        data, sr = sf.read(mp3_path)
+                        log("TTS playing MP3 directly...", "info")
+
+                    # Play with larger blocksize — no stutter
+                    sd.play(data, sr, blocksize=4096)
+                    sd.wait()
                     log("TTS playback complete.", "info")
 
                 except Exception as e:
                     log(f"TTS error: {e}", "error")
+                finally:
+                    # Cleanup WAV only — keep MP3 for UI widget
+                    try:
+                        if wav_path and os.path.exists(wav_path):
+                            os.unlink(wav_path)
+                    except Exception:
+                        pass
 
             if result.get("error"):
                 log(f"Agent error: {result['error']}", "error")
@@ -228,29 +260,45 @@ def lip_worker():
 
     try:
         reader = LipReader()
-        cap    = cv2.VideoCapture(0)
+
+        # Try CAP_DSHOW first (faster on Windows), fallback to index 1
+        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            log("Cannot open camera", "error")
+            cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(0)   # last resort default
+        if not cap.isOpened():
+            log("Cannot open camera — lip reading disabled", "error")
             shared["lip_data"] = {
                 "state"  : "error",
                 "caption": "❌ Camera not found",
                 "mar"    : 0.0
             }
             return
+
         cap.set(cv2.CAP_PROP_FRAME_WIDTH,  320)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+        cap.set(cv2.CAP_PROP_FPS, 15)      # lower FPS = less CPU
         shared["lip_active"] = True
         log("Lip reader started", "info")
+
     except Exception as e:
         log(f"Lip init error: {e}", "error")
         return
 
+    fail_count = 0
     while shared.get("mic_running", False):
         try:
             ret, frame = cap.read()
             if not ret:
+                fail_count += 1
+                if fail_count > 30:
+                    log("Camera feed lost — stopping lip reader", "error")
+                    break
                 time.sleep(0.1)
                 continue
+
+            fail_count = 0
             result = reader.process_frame(frame)
             shared["lip_data"] = {
                 "state"  : result["state"],
@@ -258,6 +306,8 @@ def lip_worker():
                 "mar"    : result["mar"],
             }
             shared["lip_frame_count"] = shared.get("lip_frame_count", 0) + 1
+            time.sleep(0.05)    # ~20 fps max
+
         except Exception as e:
             log(f"Lip loop error: {e}", "error")
             time.sleep(0.5)

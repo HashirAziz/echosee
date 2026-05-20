@@ -62,42 +62,38 @@ class SoundDetector:
             "rms"             : rms,
         }
 
-    def classify(self, features: dict) -> tuple[str, float]:
-        """
-        Rule-based classification using audio features.
-        Returns (label, confidence).
-        """
-        rms   = features["rms"]
-        zcr   = features["zero_cross_rate"]
-        sc    = features["spec_centroid"]
-        sr    = features["spec_rolloff"]
-        tempo = features["tempo"]
+def classify(self, features: dict) -> tuple[str, float]:
+    rms   = features["rms"]
+    zcr   = features["zero_cross_rate"]
+    sc    = features["spec_centroid"]
+    sr    = features["spec_rolloff"]
+    tempo = features["tempo"]
 
-        # Silence
-        if rms < SILENCE_THRESHOLD:
-            return "silence", 0.99
+    # Silence
+    if rms < SILENCE_THRESHOLD:
+        return "silence", 0.99
 
-        # Horn / car horn — high energy, mid-high centroid, low ZCR, no tempo
-        if rms > 0.15 and 1500 < sc < 4000 and zcr < 0.08 and tempo < 60:
-            return "horn", 0.80
+    # Knock / clap — sharp high-energy burst, low ZCR
+    if rms > 0.08 and zcr < 0.08 and sc < 3000:
+        return "knock", 0.75
 
-        # Alarm — high energy, very high centroid, rhythmic, high rolloff
-        if rms > 0.10 and sc > 3500 and sr > 5000 and tempo > 80:
-            return "alarm", 0.78
+    # Horn — sustained mid-freq, low ZCR
+    if rms > 0.10 and 1000 < sc < 4500 and zcr < 0.10 and tempo < 70:
+        return "horn", 0.78
 
-        # Speech — moderate energy, mid centroid, moderate-high ZCR
-        if 0.01 < rms < 0.25 and 500 < sc < 3000 and 0.04 < zcr < 0.20:
-            return "speech", 0.75
+    # Alarm — high centroid, rhythmic, high rolloff
+    if rms > 0.08 and sc > 3000 and sr > 4000 and tempo > 80:
+        return "alarm", 0.78
 
-        # Music — moderate energy, high centroid, clear tempo
-        if rms > 0.05 and sc > 2000 and tempo > 70:
-            return "music", 0.72
+    # Speech — moderate energy, mid centroid, mid ZCR
+    if 0.01 < rms < 0.30 and 500 < sc < 3500 and 0.04 < zcr < 0.22:
+        return "speech", 0.75
 
-        # Knock / impact — short burst of high energy, low ZCR
-        if rms > 0.12 and zcr < 0.05 and sc < 2000:
-            return "knock", 0.70
+    # Music — clear tempo, high centroid
+    if rms > 0.04 and sc > 1500 and tempo > 65:
+        return "music", 0.72
 
-        return "unknown", 0.50
+    return "unknown", 0.50
 
     def detect(self, audio: np.ndarray = None) -> SoundEvent:
         """Detect sound from audio array or record from mic."""

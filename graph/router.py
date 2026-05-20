@@ -1,56 +1,55 @@
-# graph/router.py — LangGraph conditional router
-import config   # loads .env first
+# graph/router.py
+import config
+import os
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from graph.state import AgentState
 from src.utils.logger import get_logger
-import os
 
 logger = get_logger("Router")
 
 ROUTER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", """You are an intent classifier for a voice AI system.
-Classify the user input into exactly ONE of these intents:
+    ("system", """You are an intent classifier. Reply with ONE word only.
 
-- factual  : questions answerable from UPLOADED documents/PDFs only
-             (e.g. "what does the document say", "summarize the PDF")
-- command  : requests needing web search, current news, recent events,
-             calculations, file operations, anything after 2023,
-             current prices, today's weather, latest updates
-             (e.g. "search for", "latest news", "current", "today",
-                   "find", "look up", "what happened recently")
+Intents:
+- general  : greetings, opinions, conversation, jokes
+- command  : web search, current news, today's info, calculations, dates
+- factual  : questions about uploaded PDF documents only
 - sound    : questions about environmental sounds or audio detection
-- general  : greetings, small talk, opinions, general conversation
 
-IMPORTANT: Any question about recent events, news, or current information
-MUST be classified as 'command' so web search is used.
+IMPORTANT: news, current events, prices, weather = command
+Uploaded docs, PDF content = factual
 
-Respond with ONLY the intent word. No explanation."""),
+One word response only."""),
     ("human", "{user_input}")
 ])
 
-llm = ChatOpenAI(
-    model="gpt-4o-mini",
-    temperature=0,
-    api_key=os.getenv("OPENAI_API_KEY")
-)
+# Module-level LLM — instantiated once, reused
+_llm = None
+
+def _get_llm():
+    global _llm
+    if _llm is None:
+        _llm = ChatOpenAI(
+            model      = "gpt-4o-mini",
+            temperature= 0,
+            max_tokens = 10,           # only needs 1 word — super fast
+            api_key    = os.getenv("OPENAI_API_KEY")
+        )
+    return _llm
 
 def classify_intent(state: AgentState) -> AgentState:
-    """LangGraph node: classify user intent → set routing."""
     user_input = state.get("user_input", "")
     if not user_input:
         return {**state, "intent": "general", "next_agent": "reasoning"}
 
     try:
-        chain  = ROUTER_PROMPT | llm
+        chain  = ROUTER_PROMPT | _get_llm()
         result = chain.invoke({"user_input": user_input})
         intent = result.content.strip().lower()
 
-        # Validate
-        valid  = {"factual", "command", "sound", "general"}
-        intent = intent if intent in valid else "general"
-
-        # Map intent → next agent
+        valid     = {"factual", "command", "sound", "general"}
+        intent    = intent if intent in valid else "general"
         route_map = {
             "factual" : "rag",
             "command" : "tool",
@@ -58,7 +57,6 @@ def classify_intent(state: AgentState) -> AgentState:
             "general" : "reasoning",
         }
         next_agent = route_map[intent]
-
         logger.info(f"Intent: {intent} → {next_agent}")
 
         return {
@@ -71,10 +69,12 @@ def classify_intent(state: AgentState) -> AgentState:
         }
     except Exception as e:
         logger.error(f"Router error: {e}")
-        return {**state, "intent": "general",
-                "next_agent": "reasoning", "error": str(e)}
-
+        return {
+            **state,
+            "intent"    : "general",
+            "next_agent": "reasoning",
+            "error"     : str(e)
+        }
 
 def route_decision(state: AgentState) -> str:
-    """LangGraph edge function — returns next node name."""
     return state.get("next_agent", "reasoning")
