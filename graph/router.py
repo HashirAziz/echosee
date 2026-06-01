@@ -9,22 +9,54 @@ from src.utils.logger import get_logger
 logger = get_logger("Router")
 
 ROUTER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", """You are an intent classifier. Reply with ONE word only.
+    ("system", """You are an intent classifier for a voice AI assistant.
+Classify the user input into exactly ONE intent word.
 
-Intents:
-- general  : greetings, opinions, conversation, jokes
-- command  : web search, current news, today's info, calculations, dates
-- factual  : questions about uploaded PDF documents only
-- sound    : questions about environmental sounds or audio detection
+INTENT DEFINITIONS:
 
-IMPORTANT: news, current events, prices, weather = command
-Uploaded docs, PDF content = factual
+general  → Use for:
+           - Greetings (hello, hi, how are you)
+           - General knowledge questions (what is X, explain X, define X)
+           - Concepts, definitions, explanations
+           - Opinions, advice, jokes, stories
+           - Programming questions, tech explanations
+           - Anything an AI can answer from its own knowledge
+           EXAMPLES: "what is AI", "explain python", "tell me a joke",
+                     "what is machine learning", "how does GPS work",
+                     "what is deep learning", "who invented electricity"
 
-One word response only."""),
+command  → Use for:
+           - Current news, recent events (after 2023)
+           - Real-time data (prices, weather, scores)
+           - Web search requests ("search for", "find", "look up")
+           - Today's date or time
+           - Anything requiring live internet data
+           EXAMPLES: "latest AI news", "current bitcoin price",
+                     "what happened today", "search for X",
+                     "who won yesterday", "weather today"
+
+factual  → Use for:
+           - Questions EXPLICITLY about an uploaded PDF or document
+           - User says "in the document", "in the PDF", "according to the file"
+           - "what does the document say", "summarize the PDF"
+           EXAMPLES: "what does the document say about X",
+                     "summarize the uploaded PDF",
+                     "what is in the file about Y"
+
+sound    → Use for:
+           - Questions about environmental sounds or noise
+           - Sound detection requests
+           EXAMPLES: "what sound do you hear", "detect noise",
+                     "what is that sound"
+
+CRITICAL RULES:
+- "What is X" or "Explain X" = ALWAYS general (AI knowledge question)
+- Only use factual if user EXPLICITLY mentions document/PDF/file
+- When unsure between general and factual → choose general
+- Respond with ONE word only: general, command, factual, or sound"""),
     ("human", "{user_input}")
 ])
 
-# Module-level LLM — instantiated once, reused
 _llm = None
 
 def _get_llm():
@@ -33,7 +65,7 @@ def _get_llm():
         _llm = ChatOpenAI(
             model      = "gpt-4o-mini",
             temperature= 0,
-            max_tokens = 10,           # only needs 1 word — super fast
+            max_tokens = 10,
             api_key    = os.getenv("OPENAI_API_KEY")
         )
     return _llm
@@ -48,8 +80,13 @@ def classify_intent(state: AgentState) -> AgentState:
         result = chain.invoke({"user_input": user_input})
         intent = result.content.strip().lower()
 
+        # Clean up — sometimes model adds punctuation
+        intent = intent.split()[0] if intent else "general"
+        intent = intent.strip(".,!?")
+
         valid     = {"factual", "command", "sound", "general"}
         intent    = intent if intent in valid else "general"
+
         route_map = {
             "factual" : "rag",
             "command" : "tool",
